@@ -118,14 +118,10 @@ export default function Checador() {
       }
 
       // 4. Registrar (el servidor calcula presente/tarde)
-      const { data: nuevo, error: errReg } = await supabase.rpc('registrar_asistencia', {
-        p_profesor_id: prof.id,
+      const { data: nuevo, error: errReg } = await supabase.rpc('registrar_asistencia_kiosco', {
+        p_numero_empleado: codigo.trim(),
+        p_nip: nip.trim(),
         p_horario_id: h.horario_id,
-        p_aula_id: h.aula_id,
-        p_metodo: 'kiosco',
-        p_beacon: null,
-        p_lat: null,
-        p_lon: null,
       })
       if (errReg) {
         console.error('[checador] registrar_asistencia:', errReg)

@@ -7,9 +7,9 @@ import {
 } from 'react'
 import type { Session, User } from '@supabase/supabase-js'
 import { esCorreoAdmin, supabase, traducirErrorAuth } from '../lib/supabase'
+import { sincronizarCola } from '../lib/colaOffline'
+import { borrarSesionLocal, guardarSesionLocal, leerSesionLocal } from '../lib/sesion'
 import type { Profesor, SesionProfesor } from '../types'
-
-const SESION_KEY = 'asistenciadoc:sesion'
 
 interface SignInResult {
   error: string | null
@@ -38,19 +38,24 @@ interface AuthContextValue {
   /** Login del administrador con Supabase Auth (correo + contraseña) */
   signInAdmin: (email: string, password: string) => Promise<{ error: string | null }>
   signOut: () => Promise<void>
-  /** Marca el NIP como ya cambiado en la sesión local */
-  marcarNipCambiado: () => void
+  /** Marca el NIP como ya cambiado y guarda el token nuevo de la sesión */
+  marcarNipCambiado: (token: string) => void
 }
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined)
 
-function leerSesionLocal(): SesionProfesor | null {
-  try {
-    const raw = localStorage.getItem(SESION_KEY)
-    return raw ? (JSON.parse(raw) as SesionProfesor) : null
-  } catch {
+/**
+ * Sesión al abrir la app. Las guardadas antes de que existiera el token ya no
+ * sirven para registrar: se pide entrar de nuevo, salvo que no haya internet
+ * (ahí se conserva para poder guardar registros pendientes).
+ */
+function sesionInicial(): SesionProfesor | null {
+  const sesion = leerSesionLocal()
+  if (sesion && !sesion.token && navigator.onLine) {
+    borrarSesionLocal()
     return null
   }
+  return sesion
 }
 
 /** Ficha del admin vinculada a su usuario de Supabase Auth (si existe) */
@@ -64,7 +69,7 @@ async function fetchProfesorAdmin(userId: string): Promise<Profesor | null> {
 }
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [local, setLocal] = useState<SesionProfesor | null>(() => leerSesionLocal())
+  const [local, setLocal] = useState<SesionProfesor | null>(sesionInicial)
   const [session, setSession] = useState<Session | null>(null)
   const [adminProfesor, setAdminProfesor] = useState<Profesor | null>(null)
   const [loading, setLoading] = useState(true)
@@ -132,7 +137,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   async function signIn(numeroEmpleado: string, nip: string): Promise<SignInResult> {
     try {
-      const { data, error } = await supabase.rpc('verificar_nip', {
+      const { data, error } = await supabase.rpc('iniciar_sesion_maestro', {
         p_numero_empleado: numeroEmpleado.trim(),
         p_nip: nip.trim(),
       })
@@ -149,9 +154,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         apellidos: fila.apellidos,
         admin: fila.admin,
         nip_temporal: fila.nip_temporal,
+        token: fila.token,
       }
-      localStorage.setItem(SESION_KEY, JSON.stringify(ses))
+      guardarSesionLocal(ses)
       setLocal(ses)
+      // Enviar lo que haya quedado pendiente de una sesión anterior
+      void sincronizarCola()
       return { error: null, nipTemporal: ses.nip_temporal, isAdmin: ses.admin }
     } catch {
       return {
@@ -173,18 +181,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   async function signOut() {
-    localStorage.removeItem(SESION_KEY)
+    const token = local?.token
+    borrarSesionLocal()
     setLocal(null)
+    // Sin red el token queda vigente en el servidor hasta que expire
+    if (token) void supabase.rpc('cerrar_sesion_maestro', { p_token: token }).then(() => {})
     if (session) await supabase.auth.signOut()
     setSession(null)
     setAdminProfesor(null)
   }
 
-  function marcarNipCambiado() {
+  function marcarNipCambiado(token: string) {
     setLocal((prev) => {
       if (!prev) return prev
-      const actualizado = { ...prev, nip_temporal: false }
-      localStorage.setItem(SESION_KEY, JSON.stringify(actualizado))
+      const actualizado = { ...prev, nip_temporal: false, token }
+      guardarSesionLocal(actualizado)
       return actualizado
     })
   }
