@@ -6,10 +6,14 @@
 // esa hora y no a la de sincronización. Las RPCs son idempotentes
 // (on conflict do nothing / coalesce), así que reenviar dos veces no duplica.
 import toast from 'react-hot-toast'
+import { borrarMarca } from './horarioOffline'
 import { esRechazo, leerSesionLocal } from './sesion'
-import { supabase } from './supabase'
+import { limite, supabase } from './supabase'
 
 const CLAVE = 'asistenciadoc:cola-offline'
+
+/** Evento que se emite cuando la cola cambió tras hablar con el servidor (refrescar UI) */
+export const EVENTO_SYNC = 'asistencia-sincronizada'
 
 export interface ItemCola {
   /** id de cliente para poder borrarlo de la cola tras sincronizar */
@@ -43,13 +47,10 @@ function guardarCola(items: ItemCola[]) {
   localStorage.setItem(CLAVE, JSON.stringify(items))
 }
 
-/** Agrega un registro a la cola (reemplaza uno anterior de la misma clase+tipo) */
+/** Agrega un registro a la cola. Si ya había uno igual, vale la primera hora. */
 export function encolar(item: ItemCola) {
-  const cola = obtenerCola().filter(
-    (i) => !(i.horario_id === item.horario_id && i.fecha === item.fecha && i.tipo === item.tipo)
-  )
-  cola.push(item)
-  guardarCola(cola)
+  if (tienePendiente(item.horario_id, item.fecha, item.tipo)) return
+  guardarCola([...obtenerCola(), item])
 }
 
 export function quitarDeCola(id: string) {
@@ -73,7 +74,17 @@ export function tienePendiente(horario_id: string, fecha: string, tipo: ItemCola
  * siguiente intento; los que el servidor rechaza se quitan y se avisa.
  * Las entradas van antes que las salidas (una salida necesita su entrada).
  */
-export async function sincronizarCola(): Promise<number> {
+export function sincronizarCola(): Promise<number> {
+  // Varias pantallas la llaman a la vez: comparten el mismo envío.
+  enCurso ??= enviarCola().finally(() => {
+    enCurso = null
+  })
+  return enCurso
+}
+
+let enCurso: Promise<number> | null = null
+
+async function enviarCola(): Promise<number> {
   if (typeof navigator !== 'undefined' && !navigator.onLine) return 0
   const sesion = leerSesionLocal()
   // En un teléfono compartido, cada quien envía solo lo suyo.
@@ -83,8 +94,9 @@ export async function sincronizarCola(): Promise<number> {
   if (cola.length === 0) return 0
 
   let sincronizados = 0
+  let rechazados = 0
   for (const item of cola) {
-    const { error } =
+    const { error, status } =
       item.tipo === 'entrada'
         ? await supabase.rpc('registrar_asistencia_maestro', {
             p_token: sesion?.token ?? null,
@@ -94,27 +106,32 @@ export async function sincronizarCola(): Promise<number> {
             p_lat: item.lat ?? null,
             p_lon: item.lon ?? null,
             p_momento: item.momento,
-          })
+          }).abortSignal(limite())
         : await supabase.rpc('registrar_salida_maestro', {
             p_token: sesion?.token ?? null,
             p_horario_id: item.horario_id,
             p_momento: item.momento,
-          })
+          }).abortSignal(limite())
 
     if (!error) {
       quitarDeCola(item.id)
       sincronizados++
+    } else if (status === 0) {
+      break // no hay internet de verdad: no insistir con los demás
     } else if (
       esRechazo(error) &&
       // Una salida cuya entrada sigue pendiente se conserva para después.
       !(item.tipo === 'salida' && tienePendiente(item.horario_id, item.fecha, 'entrada'))
     ) {
       quitarDeCola(item.id)
+      borrarMarca(item.horario_id, item.tipo)
+      rechazados++
       toast.error(
         `No se aceptó un registro guardado (${item.etiqueta}, ${item.fecha}): ${error.message} Avisa a la administración.`,
         { id: item.id, duration: 15_000 }
       )
     }
   }
+  if (sincronizados + rechazados > 0) window.dispatchEvent(new CustomEvent(EVENTO_SYNC))
   return sincronizados
 }

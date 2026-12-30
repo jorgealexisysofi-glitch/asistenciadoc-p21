@@ -6,7 +6,9 @@ import BotonNotificaciones from '../components/BotonNotificaciones'
 import { Skeleton, SkeletonCards } from '../components/Skeleton'
 import { IconTrophy } from '../components/icons'
 import { useAuth } from '../hooks/useAuth'
-import { horaActual, hoyISO, supabase } from '../lib/supabase'
+import { EVENTO_SYNC, contarPendientes } from '../lib/colaOffline'
+import { hayHorarioGuardado, proximaClaseGuardada } from '../lib/horarioOffline'
+import { horaActual, hoyISO, limite, supabase } from '../lib/supabase'
 import {
   etiquetaMetodo,
   formatFecha,
@@ -31,6 +33,8 @@ export default function ProfesorHome() {
   const [resumen, setResumen] = useState<MiResumenAsistencia | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  // Sin internet, mostrando el horario guardado en el teléfono
+  const [sinConexion, setSinConexion] = useState(false)
   // Refresca cada 30 s para que el aviso de próxima clase aparezca solo
   const [, setTick] = useState(0)
 
@@ -51,17 +55,26 @@ export default function ProfesorHome() {
         p_profesor_id: profesorId,
         p_fecha: hoyISO(),
         p_hora: horaActual(),
-      }),
+      }).abortSignal(limite()),
       supabase.rpc('get_historial_profesor', {
         p_profesor_id: profesorId,
         p_limit: 5,
-      }),
-      supabase.rpc('get_ranking_asistencia', { p_limit: 3 }),
-      supabase.rpc('get_mi_resumen_asistencia', { p_profesor_id: profesorId }),
+      }).abortSignal(limite()),
+      supabase.rpc('get_ranking_asistencia', { p_limit: 3 }).abortSignal(limite()),
+      supabase
+        .rpc('get_mi_resumen_asistencia', { p_profesor_id: profesorId })
+        .abortSignal(limite()),
     ])
 
-    if (resProxima.error || resRegistros.error) {
-      setError('No se pudo cargar tu información. Intenta de nuevo.')
+    const sinDatos = resProxima.error != null || resRegistros.error != null
+    const usarGuardado = sinDatos && hayHorarioGuardado(profesorId)
+    setSinConexion(usarGuardado)
+    if (usarGuardado) {
+      setProxima(proximaClaseGuardada(profesorId))
+    } else if (sinDatos) {
+      setError(
+        'No se pudo cargar tu información. Conéctate a internet una vez para guardar tu horario en este teléfono.'
+      )
     } else {
       setProxima(((resProxima.data ?? []) as ProximaClase[])[0] ?? null)
       setRegistros((resRegistros.data ?? []) as HistorialItem[])
@@ -76,6 +89,13 @@ export default function ProfesorHome() {
 
   useEffect(() => {
     void cargar()
+    const recargar = () => void cargar()
+    window.addEventListener('online', recargar)
+    window.addEventListener(EVENTO_SYNC, recargar)
+    return () => {
+      window.removeEventListener('online', recargar)
+      window.removeEventListener(EVENTO_SYNC, recargar)
+    }
   }, [cargar])
 
   useEffect(() => {
@@ -88,6 +108,8 @@ export default function ProfesorHome() {
     day: 'numeric',
     month: 'long',
   })
+
+  const pendientes = contarPendientes()
 
   // Mensaje personalizado de bienvenida según el patrón de asistencia esta semana
   const mensaje = mensajePersonalizado(resumen, profesorId)
@@ -108,6 +130,21 @@ export default function ProfesorHome() {
       {error && (
         <p className="mt-4 rounded-lg bg-red-50 px-3 py-2 text-sm font-medium text-red-700">
           {error}
+        </p>
+      )}
+
+      {!loading && sinConexion && (
+        <p className="mt-4 rounded-lg bg-udeg-azul-light px-3 py-2 text-sm font-medium text-udeg-azul">
+          📶 Sin internet. Puedes registrar tu asistencia: se guarda en este teléfono.
+        </p>
+      )}
+
+      {pendientes > 0 && (
+        <p className="mt-4 rounded-lg bg-amber-50 px-3 py-2 text-sm font-medium text-amber-700">
+          {pendientes === 1
+            ? 'Tienes 1 registro pendiente de enviar.'
+            : `Tienes ${pendientes} registros pendientes de enviar.`}{' '}
+          Abre la app con internet antes de 7 días para no perderlos.
         </p>
       )}
 
@@ -244,7 +281,9 @@ export default function ProfesorHome() {
             </h2>
             {registros.length === 0 ? (
               <p className="card text-sm text-gray-500">
-                Sin registros todavía. Tu historial aparecerá aquí.
+                {sinConexion
+                  ? 'Tu historial aparecerá cuando tengas internet.'
+                  : 'Sin registros todavía. Tu historial aparecerá aquí.'}
               </p>
             ) : (
               <ul className="flex flex-col gap-2">

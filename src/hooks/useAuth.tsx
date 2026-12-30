@@ -8,6 +8,7 @@ import {
 import type { Session, User } from '@supabase/supabase-js'
 import { esCorreoAdmin, supabase, traducirErrorAuth } from '../lib/supabase'
 import { sincronizarCola } from '../lib/colaOffline'
+import { descargarHorario } from '../lib/horarioOffline'
 import { borrarSesionLocal, guardarSesionLocal, leerSesionLocal } from '../lib/sesion'
 import type { Profesor, SesionProfesor } from '../types'
 
@@ -44,20 +45,6 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined)
 
-/**
- * Sesión al abrir la app. Las guardadas antes de que existiera el token ya no
- * sirven para registrar: se pide entrar de nuevo, salvo que no haya internet
- * (ahí se conserva para poder guardar registros pendientes).
- */
-function sesionInicial(): SesionProfesor | null {
-  const sesion = leerSesionLocal()
-  if (sesion && !sesion.token && navigator.onLine) {
-    borrarSesionLocal()
-    return null
-  }
-  return sesion
-}
-
 /** Ficha del admin vinculada a su usuario de Supabase Auth (si existe) */
 async function fetchProfesorAdmin(userId: string): Promise<Profesor | null> {
   const { data } = await supabase
@@ -69,7 +56,7 @@ async function fetchProfesorAdmin(userId: string): Promise<Profesor | null> {
 }
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [local, setLocal] = useState<SesionProfesor | null>(sesionInicial)
+  const [local, setLocal] = useState<SesionProfesor | null>(leerSesionLocal)
   const [session, setSession] = useState<Session | null>(null)
   const [adminProfesor, setAdminProfesor] = useState<Profesor | null>(null)
   const [loading, setLoading] = useState(true)
@@ -103,6 +90,31 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           nip_temporal: false,
         }
       : null
+
+  // Con internet: guardar el horario en el teléfono para poder registrar sin red,
+  // aunque el maestro nunca haya abierto la pantalla "Validar".
+  const profesorId = profesor?.id
+  const sesionSinToken = local != null && !local.token
+  useEffect(() => {
+    if (!profesorId) return
+    let activo = true
+    async function preparar() {
+      const hayInternet = await descargarHorario(profesorId!)
+      // Las sesiones anteriores al token ya no sirven para registrar: se pide
+      // entrar de nuevo, pero solo si de verdad hay internet para hacerlo.
+      if (activo && hayInternet && sesionSinToken) {
+        borrarSesionLocal()
+        setLocal(null)
+      }
+    }
+    const alConectar = () => void preparar()
+    alConectar()
+    window.addEventListener('online', alConectar)
+    return () => {
+      activo = false
+      window.removeEventListener('online', alConectar)
+    }
+  }, [profesorId, sesionSinToken])
 
   // Resolver la sesión de Supabase Auth (solo afecta al admin)
   useEffect(() => {
