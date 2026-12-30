@@ -5,6 +5,8 @@
 // sincronizar se le pasa a la RPC como p_momento, para que el registro quede a
 // esa hora y no a la de sincronización. Las RPCs son idempotentes
 // (on conflict do nothing / coalesce), así que reenviar dos veces no duplica.
+import toast from 'react-hot-toast'
+import { esRechazo, leerSesionLocal } from './sesion'
 import { supabase } from './supabase'
 
 const CLAVE = 'asistenciadoc:cola-offline'
@@ -67,40 +69,52 @@ export function tienePendiente(horario_id: string, fecha: string, tipo: ItemCola
 
 /**
  * Intenta reenviar todos los registros en cola. Devuelve cuántos se
- * sincronizaron. Los que fallan se quedan para el siguiente intento.
+ * sincronizaron. Los que fallan (sin red o sesión vencida) se quedan para el
+ * siguiente intento; los que el servidor rechaza se quitan y se avisa.
  * Las entradas van antes que las salidas (una salida necesita su entrada).
  */
 export async function sincronizarCola(): Promise<number> {
   if (typeof navigator !== 'undefined' && !navigator.onLine) return 0
-  const cola = obtenerCola().sort((a, b) => (a.tipo === b.tipo ? 0 : a.tipo === 'entrada' ? -1 : 1))
+  const sesion = leerSesionLocal()
+  // En un teléfono compartido, cada quien envía solo lo suyo.
+  const cola = obtenerCola()
+    .filter((i) => !sesion || i.profesor_id === sesion.id)
+    .sort((a, b) => (a.tipo === b.tipo ? 0 : a.tipo === 'entrada' ? -1 : 1))
   if (cola.length === 0) return 0
 
   let sincronizados = 0
   for (const item of cola) {
     const { error } =
       item.tipo === 'entrada'
-        ? await supabase.rpc('registrar_asistencia', {
-            p_profesor_id: item.profesor_id,
+        ? await supabase.rpc('registrar_asistencia_maestro', {
+            p_token: sesion?.token ?? null,
             p_horario_id: item.horario_id,
-            p_aula_id: item.aula_id ?? null,
             p_metodo: item.metodo ?? 'manual',
             p_beacon: item.beacon ?? null,
             p_lat: item.lat ?? null,
             p_lon: item.lon ?? null,
             p_momento: item.momento,
           })
-        : await supabase.rpc('registrar_salida', {
-            p_profesor_id: item.profesor_id,
+        : await supabase.rpc('registrar_salida_maestro', {
+            p_token: sesion?.token ?? null,
             p_horario_id: item.horario_id,
-            p_fecha: item.fecha,
             p_momento: item.momento,
           })
 
     if (!error) {
       quitarDeCola(item.id)
       sincronizados++
+    } else if (
+      esRechazo(error) &&
+      // Una salida cuya entrada sigue pendiente se conserva para después.
+      !(item.tipo === 'salida' && tienePendiente(item.horario_id, item.fecha, 'entrada'))
+    ) {
+      quitarDeCola(item.id)
+      toast.error(
+        `No se aceptó un registro guardado (${item.etiqueta}, ${item.fecha}): ${error.message} Avisa a la administración.`,
+        { id: item.id, duration: 15_000 }
+      )
     }
-    // Si hay error (sin red, o la salida aún no tiene su entrada), se conserva.
   }
   return sincronizados
 }

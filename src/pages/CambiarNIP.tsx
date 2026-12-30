@@ -3,6 +3,7 @@ import { Navigate, useNavigate } from 'react-router-dom'
 import toast from 'react-hot-toast'
 import { useAuth } from '../hooks/useAuth'
 import { supabase } from '../lib/supabase'
+import { esSesionInvalida, tokenSesion } from '../lib/sesion'
 import Logo from '../components/Logo'
 import Spinner from '../components/Spinner'
 
@@ -44,23 +45,27 @@ export default function CambiarNIP() {
     }
 
     setWorking(true)
-    const { data, error: errRpc } = await supabase.rpc('cambiar_nip', {
-      p_profesor_id: profesor.id,
+    const { data, error: errRpc } = await supabase.rpc('cambiar_nip_maestro', {
+      p_token: tokenSesion(),
       p_nip_actual: nipActual,
       p_nip_nuevo: nipNuevo,
     })
     setWorking(false)
 
     if (errRpc) {
-      setError('No se pudo cambiar el NIP. Intenta de nuevo.')
+      setError(
+        esSesionInvalida(errRpc)
+          ? errRpc.message
+          : 'No se pudo cambiar el NIP. Intenta de nuevo.'
+      )
       return
     }
-    if (data !== true) {
+    if (typeof data !== 'string') {
       setError('El NIP actual es incorrecto.')
       return
     }
 
-    marcarNipCambiado()
+    marcarNipCambiado(data)
     toast.success('NIP actualizado correctamente')
     navigate('/home', { replace: true })
   }

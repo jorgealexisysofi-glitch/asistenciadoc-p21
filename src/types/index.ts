@@ -38,6 +38,8 @@ export interface SesionProfesor {
   apellidos: string
   admin: boolean
   nip_temporal: boolean
+  /** Token de la sesión por NIP (no existe si entró con Supabase Auth) */
+  token?: string
 }
 
 /** Espacio físico con beacon ESP32 (tabla `aulas`) */

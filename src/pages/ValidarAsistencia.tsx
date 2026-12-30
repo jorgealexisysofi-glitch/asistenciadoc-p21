@@ -21,6 +21,7 @@ import {
   tienePendiente,
   type ItemCola,
 } from '../lib/colaOffline'
+import { esRechazo, esSesionInvalida, tokenSesion } from '../lib/sesion'
 import { EVENTO_SYNC } from '../components/ConnectionWatcher'
 import type { ClaseSalida, HorarioActivo, MetodoDeteccion, RegistroClase } from '../types'
 
@@ -75,6 +76,9 @@ function claseActivaDeCache(profesorId: string): HorarioActivo | null {
     return null
   }
 }
+
+const MENSAJE_SESION =
+  'Tu sesión venció. El registro quedó guardado en este teléfono: cierra sesión y vuelve a entrar con tu NIP para enviarlo.'
 
 /** Genera un id de cliente para la cola (con respaldo si no hay crypto.randomUUID) */
 function nuevoId(): string {
@@ -238,19 +242,25 @@ export default function ValidarAsistencia() {
       return
     }
 
-    // RPC SECURITY DEFINER: registra usando profesor_id (sin sesión de Supabase).
-    // El estado (presente/tarde) lo calcula el servidor. p_momento null = ahora.
-    const { error } = await supabase.rpc('registrar_asistencia', {
-      p_profesor_id: profesorId,
+    // El servidor identifica al maestro por el token de su sesión y calcula el
+    // estado (presente/tarde). p_momento null = ahora.
+    const { error } = await supabase.rpc('registrar_asistencia_maestro', {
+      p_token: tokenSesion(),
       p_horario_id: horario.horario_id,
-      p_aula_id: horario.aula_id,
       p_metodo: metodoRegistro,
       p_beacon: beacon,
       p_lat: coords?.latitud ?? null,
       p_lon: coords?.longitud ?? null,
       p_momento: null,
     })
-    if (error) {
+    if (error && esRechazo(error)) {
+      setResultado({ tipo: 'error', mensaje: error.message })
+      toast.error('No se registró tu asistencia.')
+    } else if (error && esSesionInvalida(error)) {
+      // Se conserva la hora real; se envía sola al volver a entrar.
+      guardarOffline(metodoRegistro, beacon)
+      setResultado({ tipo: 'error', mensaje: MENSAJE_SESION })
+    } else if (error) {
       // La red pudo caerse a mitad del envío: guardar offline en vez de fallar.
       console.error('[registrar_asistencia] falló, se guarda offline:', error)
       guardarOffline(metodoRegistro, beacon)
@@ -301,15 +311,17 @@ export default function ValidarAsistencia() {
       return
     }
 
-    const { error } = await supabase.rpc('registrar_salida', {
-      p_profesor_id: profesorId,
+    const { error } = await supabase.rpc('registrar_salida_maestro', {
+      p_token: tokenSesion(),
       p_horario_id: salida.horario_id,
-      p_fecha: hoyISO(),
       p_momento: null,
     })
-    if (error) {
-      // Sin red a mitad del envío: guardar offline.
+    if (error && esRechazo(error)) {
+      toast.error(error.message)
+    } else if (error) {
+      // Sin red a mitad del envío o sesión vencida: guardar offline.
       guardarSalidaOffline()
+      if (esSesionInvalida(error)) toast.error(MENSAJE_SESION, { duration: 10_000 })
     } else {
       toast.success('¡Salida firmada!')
       await cargar()
