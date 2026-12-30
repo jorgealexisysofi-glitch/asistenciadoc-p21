@@ -6,7 +6,14 @@ import EstadoBadge from '../components/EstadoBadge'
 import Spinner from '../components/Spinner'
 import { useAuth } from '../hooks/useAuth'
 import { useBeaconDetection } from '../hooks/useBeaconDetection'
-import { horaActual, hoyISO, supabase } from '../lib/supabase'
+import { horaActual, hoyISO, limite, supabase } from '../lib/supabase'
+import {
+  anotarMarca,
+  claseActivaGuardada,
+  claseParaSalidaGuardada,
+  hayHorarioGuardado,
+  registroGuardado,
+} from '../lib/horarioOffline'
 import {
   FIRMAR_SALIDA_HABILITADO,
   SALIDA_ANTES_MIN,
@@ -16,13 +23,13 @@ import {
   formatHoraRegistro,
 } from '../lib/asistencia'
 import {
+  EVENTO_SYNC,
   encolar,
   sincronizarCola,
   tienePendiente,
   type ItemCola,
 } from '../lib/colaOffline'
 import { esRechazo, esSesionInvalida, tokenSesion } from '../lib/sesion'
-import { EVENTO_SYNC } from '../components/ConnectionWatcher'
 import type { ClaseSalida, HorarioActivo, MetodoDeteccion, RegistroClase } from '../types'
 
 type Resultado = { tipo: 'ok' | 'error' | 'info'; mensaje: string } | null
@@ -41,41 +48,6 @@ function esIOS(): boolean {
 // Bluefy/WebBLE inyectan navigator.bluetooth: si existe, la detección sí funciona,
 // así que el aviso solo aplica en iOS SIN Web Bluetooth (Safari/Chrome iOS normales).
 const iosSinBluetooth = esIOS() && !('bluetooth' in navigator)
-
-// Caché del HORARIO COMPLETO del maestro: se guarda cada vez que hay internet,
-// para que sin conexión la app pueda determinar la clase actual (cualquiera, no
-// solo la última vista) y permitir registrar.
-const CLAVE_CACHE_HORARIO = 'asistenciadoc:horario-completo'
-
-function guardarCacheCompleto(profesorId: string, horarios: HorarioActivo[]) {
-  try {
-    localStorage.setItem(CLAVE_CACHE_HORARIO, JSON.stringify({ profesorId, horarios }))
-  } catch {
-    /* memoria llena: se ignora */
-  }
-}
-
-/** Clase activa AHORA según el horario completo cacheado (para uso offline) */
-function claseActivaDeCache(profesorId: string): HorarioActivo | null {
-  try {
-    const raw = localStorage.getItem(CLAVE_CACHE_HORARIO)
-    if (!raw) return null
-    const { profesorId: pid, horarios } = JSON.parse(raw) as {
-      profesorId: string
-      horarios: HorarioActivo[]
-    }
-    if (pid !== profesorId) return null
-    const dow = new Date().getDay()
-    const dia = dow === 0 ? 7 : dow // ISO: 1=Lunes … 7=Domingo
-    const ahora = horaActual()
-    return (
-      horarios.find((h) => h.dia_semana === dia && ahora >= h.hora_inicio && ahora < h.hora_fin) ??
-      null
-    )
-  } catch {
-    return null
-  }
-}
 
 const MENSAJE_SESION =
   'Tu sesión venció. El registro quedó guardado en este teléfono: cierra sesión y vuelve a entrar con tu NIP para enviarlo.'
@@ -99,6 +71,8 @@ export default function ValidarAsistencia() {
   // Registros de esta clase pendientes de enviar (guardados sin conexión)
   const [pendEntrada, setPendEntrada] = useState(false)
   const [pendSalida, setPendSalida] = useState(false)
+  // Sin internet y sin horario guardado: no se puede saber qué clase toca
+  const [sinHorario, setSinHorario] = useState(false)
 
   const profesorId = profesor?.id
 
@@ -118,63 +92,74 @@ export default function ValidarAsistencia() {
     }
     setLoading(true)
     const fecha = hoyISO()
-    const { data, error } = await supabase.rpc('get_horario_activo', {
-      p_profesor_id: profesorId,
-      p_fecha: fecha,
-      p_hora: horaActual(),
-    })
-
-    // Sin conexión (o error de red): usar la clase cacheada si la app la cargó
-    // antes mientras había red, para poder registrar igual.
-    if (error) {
-      const cache = claseActivaDeCache(profesorId)
-      setHorario(cache)
-      setSalida(null)
-      if (cache) {
-        const pend = tienePendiente(cache.horario_id, fecha, 'entrada')
-        setPendEntrada(pend)
-        setPendSalida(tienePendiente(cache.horario_id, fecha, 'salida'))
-        // Si ya se registró offline, mostrarla como registrada (pendiente).
-        setRegistro(
-          pend ? { id: 'offline', estado: calcularEstado(cache.hora_inicio), hora_registro: '' } : null
-        )
-      } else {
-        setRegistro(null)
-      }
-      setLoading(false)
-      return
-    }
-
-    const h = ((data ?? []) as HorarioActivo[])[0] ?? null
-    setHorario(h)
-
-    // Con internet: cachear el horario COMPLETO para poder registrar offline
-    // en cualquier clase (no solo la que esté activa en este momento).
-    const { data: completo } = await supabase.rpc('get_horario_completo', {
-      p_profesor_id: profesorId,
-    })
-    if (completo) guardarCacheCompleto(profesorId, completo as HorarioActivo[])
-
-    if (h) {
-      const { data: reg } = await supabase.rpc('get_registro_clase', {
-        p_profesor_id: profesorId,
-        p_horario_id: h.horario_id,
-        p_fecha: fecha,
-      })
-      setRegistro(((reg ?? []) as RegistroClase[])[0] ?? null)
-      setPendEntrada(tienePendiente(h.horario_id, fecha, 'entrada'))
-      setPendSalida(tienePendiente(h.horario_id, fecha, 'salida'))
-    }
-
-    // Firmar salida (solo si la función está habilitada): clase cuya ventana de
-    // salida está abierta ahora, aunque la clase ya haya terminado hace poco.
-    if (FIRMAR_SALIDA_HABILITADO) {
-      const { data: sal } = await supabase.rpc('get_clase_para_salida', {
+    const { data, error } = await supabase
+      .rpc('get_horario_activo', {
         p_profesor_id: profesorId,
         p_fecha: fecha,
         p_hora: horaActual(),
       })
-      setSalida(((sal ?? []) as ClaseSalida[])[0] ?? null)
+      .abortSignal(limite())
+
+    // Sin internet se usa el horario guardado en el teléfono (ver useAuth).
+    const h = error
+      ? claseActivaGuardada(profesorId)
+      : (((data ?? []) as HorarioActivo[])[0] ?? null)
+    setHorario(h)
+    setSinHorario(error != null && !hayHorarioGuardado(profesorId))
+
+    let reg: RegistroClase | null = null
+    if (h) {
+      const pendiente = tienePendiente(h.horario_id, fecha, 'entrada')
+      const res = error
+        ? null
+        : await supabase
+            .rpc('get_registro_clase', {
+              p_profesor_id: profesorId,
+              p_horario_id: h.horario_id,
+              p_fecha: fecha,
+            })
+            .abortSignal(limite())
+      reg = ((res?.data ?? []) as RegistroClase[])[0] ?? null
+      if (reg) {
+        anotarMarca({
+          horario_id: h.horario_id,
+          tipo: 'entrada',
+          momento: reg.hora_registro,
+          estado: reg.estado,
+        })
+      } else if (!res || res.error || pendiente) {
+        reg = registroGuardado(h.horario_id)
+      }
+      setPendEntrada(pendiente)
+    }
+    setRegistro(reg)
+
+    // Firmar salida (solo si la función está habilitada): clase cuya ventana de
+    // salida está abierta ahora, aunque la clase ya haya terminado hace poco.
+    if (FIRMAR_SALIDA_HABILITADO) {
+      const res = error
+        ? null
+        : await supabase
+            .rpc('get_clase_para_salida', {
+              p_profesor_id: profesorId,
+              p_fecha: fecha,
+              p_hora: horaActual(),
+            })
+            .abortSignal(limite())
+      let sal = ((res?.data ?? []) as ClaseSalida[])[0] ?? null
+      const local = claseParaSalidaGuardada(profesorId)
+      // El servidor aún no conoce lo que sigue pendiente de enviar.
+      if (
+        local &&
+        (!res ||
+          res.error ||
+          tienePendiente(local.horario_id, fecha, 'entrada') ||
+          tienePendiente(local.horario_id, fecha, 'salida'))
+      ) {
+        sal = local
+      }
+      setSalida(sal)
+      setPendSalida(sal != null && tienePendiente(sal.horario_id, fecha, 'salida'))
     }
     setLoading(false)
   }, [profesorId])
@@ -183,22 +168,13 @@ export default function ValidarAsistencia() {
     void cargar()
   }, [cargar])
 
-  // Al montar y al reconectar: sincronizar la cola y refrescar la vista.
+  // Enviar lo pendiente al entrar (al reconectar lo hace ConnectionWatcher) y
+  // refrescar la vista cuando el servidor acepta o rechaza algo de la cola.
   useEffect(() => {
-    async function sincronizarYRefrescar() {
-      const n = await sincronizarCola()
-      if (n > 0) await cargar()
-    }
-    function alReconectar() {
-      void sincronizarYRefrescar()
-    }
-    if (navigator.onLine) void sincronizarYRefrescar()
-    window.addEventListener('online', alReconectar)
-    window.addEventListener(EVENTO_SYNC, alReconectar)
-    return () => {
-      window.removeEventListener('online', alReconectar)
-      window.removeEventListener(EVENTO_SYNC, alReconectar)
-    }
+    const refrescar = () => void cargar()
+    window.addEventListener(EVENTO_SYNC, refrescar)
+    void sincronizarCola()
+    return () => window.removeEventListener(EVENTO_SYNC, refrescar)
   }, [cargar])
 
   /** Guarda el registro en la cola local (sin red) y confirma de forma optimista */
@@ -220,13 +196,15 @@ export default function ValidarAsistencia() {
       etiqueta: `${horario.materia_nombre} · entrada`,
     }
     encolar(item)
+    const estado = calcularEstado(horario.hora_inicio)
+    anotarMarca({ horario_id: horario.horario_id, tipo: 'entrada', momento, estado })
     // Confirmación optimista: mostrar como registrada (pendiente de enviar).
-    setRegistro({ id: item.id, estado: calcularEstado(horario.hora_inicio), hora_registro: momento })
+    setRegistro({ id: item.id, estado, hora_registro: momento })
     setPendEntrada(true)
     setResultado({
       tipo: 'info',
       mensaje:
-        'Sin conexión: tu asistencia se guardó en el teléfono y se enviará sola cuando vuelvas a tener internet.',
+        'Sin conexión: tu asistencia se guardó en este teléfono con la hora actual. Abre la app con internet en los próximos 7 días para enviarla.',
     })
     toast('Guardado sin conexión. Se enviará al reconectar.', { icon: '📶' })
   }
@@ -252,7 +230,7 @@ export default function ValidarAsistencia() {
       p_lat: coords?.latitud ?? null,
       p_lon: coords?.longitud ?? null,
       p_momento: null,
-    })
+    }).abortSignal(limite())
     if (error && esRechazo(error)) {
       setResultado({ tipo: 'error', mensaje: error.message })
       toast.error('No se registró tu asistencia.')
@@ -296,6 +274,7 @@ export default function ValidarAsistencia() {
       fecha: hoyISO(),
       etiqueta: `${salida.materia_nombre} · salida`,
     })
+    anotarMarca({ horario_id: salida.horario_id, tipo: 'salida', momento })
     setPendSalida(true)
     setSalida({ ...salida, hora_salida: momento })
     toast('Salida guardada sin conexión. Se enviará al reconectar.', { icon: '📶' })
@@ -315,7 +294,7 @@ export default function ValidarAsistencia() {
       p_token: tokenSesion(),
       p_horario_id: salida.horario_id,
       p_momento: null,
-    })
+    }).abortSignal(limite())
     if (error && esRechazo(error)) {
       toast.error(error.message)
     } else if (error) {
@@ -358,8 +337,9 @@ export default function ValidarAsistencia() {
         FIRMAR_SALIDA_HABILITADO && salida ? null : (
           <div className="card mt-5 flex flex-col gap-4">
             <p className="text-sm text-gray-600">
-              No tienes clase programada en este momento, por lo que no hay asistencia que
-              validar.
+              {sinHorario
+                ? 'No hay internet y este teléfono aún no tiene guardado tu horario. Conéctate una vez para descargarlo; después podrás registrar sin internet. Mientras tanto, usa el punto de control.'
+                : 'No tienes clase programada en este momento, por lo que no hay asistencia que validar.'}
             </p>
             <Link to="/home" className="btn-ghost">
               ← Volver al inicio

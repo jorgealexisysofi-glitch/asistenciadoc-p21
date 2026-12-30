@@ -54,6 +54,17 @@ export function traducirErrorAuth(error: { message: string; status?: number }): 
   return 'Ocurrió un error al iniciar sesión. Intenta de nuevo.'
 }
 
+/**
+ * Tiempo máximo de espera para una consulta: `.abortSignal(limite())`. Con WiFi
+ * sin internet el navegador dice estar "en línea" y las peticiones se quedan
+ * colgadas; al vencer, la app pasa al modo sin conexión.
+ */
+export function limite(ms = 8_000): AbortSignal {
+  const ctrl = new AbortController()
+  setTimeout(() => ctrl.abort(), ms)
+  return ctrl.signal
+}
+
 /** Fecha local de hoy en formato YYYY-MM-DD */
 export function hoyISO(): string {
   const d = new Date()
